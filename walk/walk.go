@@ -29,12 +29,83 @@ func NewWalker(basedir string, logger *slog.Logger, database *db.DB) (w *Walker)
 		db:      database,
 	}
 
+	w.logger.Info("basedir", slog.String("dir", basedir))
+
 	return w
+}
+
+func (w *Walker) walk(ctx context.Context, wg *sync.WaitGroup, existingPaths []string, paths chan<- string, errs chan<- error) {
+	err := filepath.WalkDir(w.baseDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		if slices.Contains(existingPaths, path) {
+			w.logger.InfoContext(ctx, "path in DB; skipping", slog.String("path", path))
+			return nil
+		}
+
+		match, err := regexp.MatchString(`\.(mp3|m4a|ogg)$`, path)
+		if err != nil {
+			return err
+		}
+
+		if match {
+			paths <- path
+		}
+		return nil
+	})
+	errs <- err
+	wg.Done()
+}
+
+func (w *Walker) tag(ctx context.Context, paths <-chan string, errs <-chan error) {
+	for {
+		select {
+		case <-ctx.Done():
+			w.logger.DebugContext(ctx, "cancelling")
+		case path := <-paths:
+			tagMeta, checksum, err := getTags(path)
+			if err != nil {
+				w.logger.ErrorContext(ctx, "could not get tags", slog.String("path", path))
+				continue
+			}
+
+			var trackNum int
+			var title, artist, albumArtist string
+
+			if tagMeta != nil {
+				trackNum, _ = tagMeta.Track()
+				title = tagMeta.Title()
+				artist = tagMeta.Artist()
+				albumArtist = tagMeta.AlbumArtist()
+			}
+
+			track := &db.Track{
+				Location:    path,
+				Checksum:    checksum,
+				Title:       title,
+				Artist:      artist,
+				AlbumArtist: albumArtist,
+				Track:       uint(trackNum),
+			}
+			err = w.db.Create(track)
+			if err != nil {
+				w.logger.ErrorContext(ctx, "error adding record", slog.String("path", path), slog.String("error", err.Error()))
+			} else {
+				w.logger.InfoContext(ctx, "added", slog.String("path", path))
+			}
+		case err := <-errs:
+			if err != nil {
+				w.logger.ErrorContext(ctx, "error walking directory", slog.String("error", err.Error()))
+			}
+		}
+	}
 }
 
 // FindMP3
 func (w *Walker) FindMP3(ctx context.Context, recurse bool) (err error) {
-	paths := make(chan string)
+	paths := make(chan string, 4)
 	errs := make(chan error)
 
 	w.logger.InfoContext(ctx, "starting walk")
@@ -48,73 +119,8 @@ func (w *Walker) FindMP3(ctx context.Context, recurse bool) (err error) {
 		return err
 	}
 
-	go func(paths chan<- string, errs chan<- error) {
-		err := filepath.WalkDir(w.baseDir, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-
-			if slices.Contains(existingPaths, path) {
-				w.logger.InfoContext(ctx, "path in DB; skipping", slog.String("path", path))
-				return nil
-			}
-
-			match, err := regexp.MatchString(`\.(mp3|m4a|ogg)$`, path)
-			if err != nil {
-				return err
-			}
-
-			if match {
-				paths <- path
-			}
-			return nil
-		})
-		errs <- err
-		wg.Done()
-	}(paths, errs)
-
-	go func(paths <-chan string, errs <-chan error) {
-		for {
-			select {
-			case <-ctx.Done():
-				w.logger.DebugContext(ctx, "cancelling")
-			case path := <-paths:
-				tagMeta, checksum, err := getTags(path)
-				if err != nil {
-					w.logger.ErrorContext(ctx, "could not get tags", slog.String("path", path))
-				}
-
-				var trackNum int
-				var title, artist, albumArtist string
-
-				if tagMeta != nil {
-					trackNum, _ = tagMeta.Track()
-					title = tagMeta.Title()
-					artist = tagMeta.Artist()
-					albumArtist = tagMeta.AlbumArtist()
-				}
-
-				track := &db.Track{
-					Location:    path,
-					Checksum:    checksum,
-					Title:       title,
-					Artist:      artist,
-					AlbumArtist: albumArtist,
-					Track:       uint(trackNum),
-				}
-				err = w.db.Create(track)
-				if err != nil {
-					w.logger.ErrorContext(ctx, "error adding record", slog.String("path", path), slog.String("error", err.Error()))
-				} else {
-					w.logger.InfoContext(ctx, "added", slog.String("path", path))
-				}
-			case err := <-errs:
-				if err != nil {
-					w.logger.ErrorContext(ctx, "error walking directory", slog.String("error", err.Error()))
-				}
-			}
-		}
-	}(paths, errs)
+	go w.walk(ctx, &wg, existingPaths, paths, errs)
+	go w.tag(ctx, paths, errs)
 
 	wg.Wait()
 
