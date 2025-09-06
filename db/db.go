@@ -3,8 +3,10 @@ package db
 import (
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/janikgar/go-plex-dedupe/types"
 	"gorm.io/gorm"
 )
 
@@ -48,6 +50,23 @@ func (d *DB) Create(t *Track) (err error) {
 	return
 }
 
+func (d *DB) Upsert(t *Track) (err error) {
+	var existingTrack Track
+	try := d.db.Select("id", "location").Where("location = ?", t.Location).First(&existingTrack)
+	if try.Error != nil {
+		d.logger.Debug("could not find existing track", slog.String("location", t.Location), slog.Any("error", err))
+	} else {
+		d.logger.Info("found existing track", slog.String("location", t.Location), slog.Any("ID", existingTrack.ID))
+		t.ID = existingTrack.ID
+	}
+
+	result := d.db.Save(t)
+	if result.Error != nil {
+		err = result.Error
+	}
+	return
+}
+
 func (d *DB) DeleteByLocation(location string) (err error) {
 	result := d.db.Delete(&Track{}, d.db.Where("location = ?", location))
 	if result.Error != nil {
@@ -56,8 +75,8 @@ func (d *DB) DeleteByLocation(location string) (err error) {
 	return
 }
 
-func (d *DB) GetPaths() (paths []string, err error) {
-	result := d.db.Select("location").Find(&Track{})
+func (d *DB) GetPaths() (paths []types.WalkPath, err error) {
+	result := d.db.Select("location", "updated_at").Find(&Track{})
 	if result.Error != nil {
 		err = result.Error
 		return
@@ -72,11 +91,12 @@ func (d *DB) GetPaths() (paths []string, err error) {
 
 	for rows.Next() {
 		var path string
-		err = rows.Scan(&path)
+		var mTime time.Time
+		err = rows.Scan(&path, &mTime)
 		if err != nil {
 			return
 		}
-		paths = append(paths, path)
+		paths = append(paths, types.WalkPath{Path: path, ModTime: mTime})
 	}
 	return
 }

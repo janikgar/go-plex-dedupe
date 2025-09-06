@@ -9,11 +9,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"sync"
-
-	"slices"
+	"time"
 
 	"github.com/dhowden/tag"
 	"github.com/janikgar/go-plex-dedupe/db"
+	"github.com/janikgar/go-plex-dedupe/types"
 )
 
 type Walker struct {
@@ -34,24 +34,39 @@ func NewWalker(basedir string, logger *slog.Logger, database *db.DB) (w *Walker)
 	return w
 }
 
-func (w *Walker) walk(ctx context.Context, wg *sync.WaitGroup, existingPaths []string, paths chan<- string, errs chan<- error) {
-	err := filepath.WalkDir(w.baseDir, func(path string, d fs.DirEntry, err error) error {
+func (w *Walker) walk(ctx context.Context, wg *sync.WaitGroup, existingPaths []types.WalkPath, wPaths chan<- types.WalkPath, errs chan<- error) {
+	existingPathMap := make(map[string]time.Time, len(existingPaths))
+
+	for _, ep := range existingPaths {
+		existingPathMap[ep.Path] = ep.ModTime
+	}
+
+	err := filepath.WalkDir(w.baseDir, func(pathName string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 
-		if slices.Contains(existingPaths, path) {
-			w.logger.InfoContext(ctx, "path in DB; skipping", slog.String("path", path))
-			return nil
+		info, err := d.Info()
+		if err != nil {
+			return err
 		}
 
-		match, err := regexp.MatchString(`\.(mp3|m4a|ogg)$`, path)
+		mTime := info.ModTime()
+
+		if modTime, ok := existingPathMap[pathName]; ok {
+			if modTime.After(mTime) {
+				w.logger.DebugContext(ctx, "path in DB and not changed; skipping", slog.String("path", pathName))
+				return nil
+			}
+		}
+
+		match, err := regexp.MatchString(`\.(mp3|m4a|ogg)$`, pathName)
 		if err != nil {
 			return err
 		}
 
 		if match {
-			paths <- path
+			wPaths <- types.WalkPath{Path: pathName, ModTime: mTime}
 		}
 		return nil
 	})
@@ -59,15 +74,15 @@ func (w *Walker) walk(ctx context.Context, wg *sync.WaitGroup, existingPaths []s
 	wg.Done()
 }
 
-func (w *Walker) tag(ctx context.Context, paths <-chan string, errs <-chan error) {
+func (w *Walker) tag(ctx context.Context, wPaths <-chan types.WalkPath, errs <-chan error) {
 	for {
 		select {
 		case <-ctx.Done():
 			w.logger.DebugContext(ctx, "cancelling")
-		case path := <-paths:
-			tagMeta, checksum, err := getTags(path)
+		case wPath := <-wPaths:
+			tagMeta, checksum, err := getTags(wPath.Path)
 			if err != nil {
-				w.logger.ErrorContext(ctx, "could not get tags", slog.String("path", path))
+				w.logger.ErrorContext(ctx, "could not get tags", slog.String("path", wPath.Path))
 				continue
 			}
 
@@ -82,18 +97,19 @@ func (w *Walker) tag(ctx context.Context, paths <-chan string, errs <-chan error
 			}
 
 			track := &db.Track{
-				Location:    path,
+				Location:    wPath.Path,
 				Checksum:    checksum,
 				Title:       title,
 				Artist:      artist,
 				AlbumArtist: albumArtist,
 				Track:       uint(trackNum),
 			}
-			err = w.db.Create(track)
+			// err = w.db.Create(track)
+			err = w.db.Upsert(track)
 			if err != nil {
-				w.logger.ErrorContext(ctx, "error adding record", slog.String("path", path), slog.String("error", err.Error()))
+				w.logger.ErrorContext(ctx, "error adding record", slog.String("path", wPath.Path), slog.String("error", err.Error()))
 			} else {
-				w.logger.InfoContext(ctx, "added", slog.String("path", path))
+				w.logger.InfoContext(ctx, "added", slog.String("path", wPath.Path))
 			}
 		case err := <-errs:
 			if err != nil {
@@ -105,7 +121,7 @@ func (w *Walker) tag(ctx context.Context, paths <-chan string, errs <-chan error
 
 // FindMP3
 func (w *Walker) FindMP3(ctx context.Context, recurse bool) (err error) {
-	paths := make(chan string, 4)
+	wPaths := make(chan types.WalkPath, 4)
 	errs := make(chan error)
 
 	w.logger.InfoContext(ctx, "starting walk")
@@ -119,8 +135,8 @@ func (w *Walker) FindMP3(ctx context.Context, recurse bool) (err error) {
 		return err
 	}
 
-	go w.walk(ctx, &wg, existingPaths, paths, errs)
-	go w.tag(ctx, paths, errs)
+	go w.walk(ctx, &wg, existingPaths, wPaths, errs)
+	go w.tag(ctx, wPaths, errs)
 
 	wg.Wait()
 
