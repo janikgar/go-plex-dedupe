@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"regexp"
 	"runtime"
 	"runtime/pprof"
 	"slices"
@@ -21,6 +22,8 @@ func main() {
 	dbLocation := flag.String("db", "music.db", "Path to the dedupe database")
 	findDupes := flag.Bool("find", false, "find duplicates")
 	dedupe := flag.Bool("dedupe", false, "remove duplicates (keep the longest path)")
+	dryrun := flag.Bool("dryrun", true, "dryrun")
+	method := flag.String("method", "shortest", "dedupe method (shortest, parenthesized)")
 	cpuprof := flag.Bool("cpuprof", false, "write CPU profile")
 	memprof := flag.Bool("memprof", false, "write memory profile")
 
@@ -73,33 +76,17 @@ func main() {
 			return
 		}
 
-		for id, filenames := range dupes {
-			newFileNames := slices.SortedStableFunc(slices.Values(filenames), func(a, b string) int {
-				return -1 * cmp.Compare(len(a), len(b))
-			})
-			for i, newFileName := range newFileNames {
-				verb := "KEEP"
-				if i != 0 {
-					verb = "DROP"
-					if *dedupe {
-						verb = "DELETED"
-						if err = os.Remove(newFileName); err != nil {
-							logger.Error("could not remove file %s", newFileName, slog.Any("err", err))
-						}
-						if err = database.DeleteByLocation(newFileName); err != nil {
-							logger.Error("could not remove file %s from database", newFileName, slog.Any("err", err))
-						}
-					}
-				}
-				fmt.Printf("%s: %s %s\n", id, verb, newFileName)
+		if *dedupe {
+			switch *method {
+			case "shortest":
+				keepShortest(dupes, *logger, *database, *dryrun)
 			}
 		}
-
 		return
 	} else if len(flag.Args()) > 0 {
 		err = database.Migrate()
 		if err != nil {
-			os.Exit(1)
+			logger.Error("error migrating database", slog.Any("error", err))
 		}
 
 		walker := walk.NewWalker(flag.Args()[0], logger, database)
@@ -122,6 +109,46 @@ func main() {
 
 		if err := pprof.Lookup("allocs").WriteTo(memProfFile, 0); err != nil {
 			logger.Error("could not write mem pprof", slog.String("filename", "mem.pprof"), slog.Any("error", err))
+		}
+	}
+}
+
+func keepShortest(dupes map[string][]string, logger slog.Logger, database db.DB, dryrun bool) {
+	var err error
+	for id, filenames := range dupes {
+		newFileNames := slices.SortedStableFunc(slices.Values(filenames), func(a, b string) int {
+			return -1 * cmp.Compare(len(a), len(b))
+		})
+		for i, newFileName := range newFileNames {
+			verb := "KEEP"
+			if i != 0 {
+				if dryrun {
+					verb = "DROPPED"
+				} else {
+					verb = "DELETED"
+					if err = os.Remove(newFileName); err != nil {
+						logger.Error("could not remove file %s", newFileName, slog.Any("err", err))
+					}
+					if err = database.DeleteByLocation(newFileName); err != nil {
+						logger.Error("could not remove file %s from database", newFileName, slog.Any("err", err))
+					}
+				}
+			}
+			fmt.Printf("%s: %s %s\n", id, verb, newFileName)
+		}
+	}
+}
+
+func removeParenthesized(dupes map[string][]string, logger slog.Logger, database db.DB, dryrun bool) {
+	// var err error
+	pattern := regexp.MustCompile(`\(.\)\....$`)
+	for id, filenames := range dupes {
+		for _, filename := range filenames {
+			verb := "KEEP"
+			if pattern.MatchString(filename) {
+				verb = "DROPPED"
+			}
+			fmt.Printf("%s: %s %s\n", id, verb, filename)
 		}
 	}
 }
